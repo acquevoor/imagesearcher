@@ -299,6 +299,22 @@ def xtest():
     b.wait()  # 151st within the hour waits for the oldest to age out
     assert now[0] >= first + 3600, (now[0], first)
 
+    # what you clicked goes before a background request that is waiting its turn
+    gaps, order = (x.GAP, x.JITTER), []
+    x.GAP, x.JITTER = 0.4, 0
+    try:
+        b = x.Budget()
+        b.wait(op="UserTweets")
+        bg = threading.Thread(target=lambda: (b.wait(op="UserTweets"), order.append("background")))
+        bg.start()
+        time.sleep(0.1)
+        b.wait(op="SearchTimeline")
+        order.append("search")
+        bg.join(5)
+        assert order == ["search", "background"] and b.stamps[2] - b.stamps[1] >= 0.39, (order, b.stamps)
+    finally:
+        x.GAP, x.JITTER = gaps
+
     conf = {"x": {**core.DEFAULTS["x"], "pause_min": 9999, "pause_random": True}}
     assert x.pause_minutes(conf, rand=lambda: 1.0) == x.MAX_PAUSE_MIN
     conf["x"]["pause_min"] = 120
@@ -357,6 +373,20 @@ def xtest():
         assert sent[0] == ("SearchTimeline", {"rawQuery": "miku filter:media", "count": 40, "querySource": "typed_query", "product": "Top",
                                               "withGrokTranslatedBio": False}) and sent[1][1]["cursor"] == "CUR2"
         assert x.SearchSource({}, "a filter:images").q == "a filter:images"
+        assert x.SearchSource({}, "mina", nsfw=True).q == "mina filter:media -filter:safe"
+        nsfw_reply = {"data": {"search_by_raw_query": {"search_timeline": {"timeline": {"instructions": [{"type": "TimelineAddEntries", "entries": [
+            entry(tweet("3", "7", "plain", [photo], sensitive=True)),
+            entry(tweet("2", "8", "painter", [photo], sensitive=True)),
+            entry(tweet("1", "9", "other", [photo]))]}]}}}}}
+        nsfw_reply["data"]["search_by_raw_query"]["search_timeline"]["timeline"]["instructions"][0]["entries"][1]["content"]["itemContent"][
+            "tweet_results"]["result"]["core"]["user_results"]["result"]["legacy"] = {"description": "AI art / commissions open", "media_count": 900,
+                                                                                      "statuses_count": 1000}
+        x.gql = lambda conf, state, op, v: nsfw_reply
+        assert [p["handle"] for p in x.SearchSource({}, "mina", "Top", nsfw=True).fetch(1)] == ["painter", "plain", "other"], "artist first, then X's order"
+        assert x.artist_score({"name": "Bob", "bio": "I draw. Fanbox in bio", "media": 10, "posts": 100}, False) == 2
+        assert x.artist_score({"name": "Bob", "bio": "tea and cats", "media": 50, "posts": 100}, True) == 2
+        assert x.artist_score({"name": "Bob", "bio": "painting the town", "media": 0, "posts": 100}, False) == 0  # 'art' inside a word doesn't count
+        assert x.artist_score({"name": "kitty 🔞", "bio": "", "media": 0, "posts": 100}, False) == 2
     finally:
         x.gql, x.load_state = orig
     # x-client-transaction-id: the animation key matches XClientTransaction's own, the id decodes back

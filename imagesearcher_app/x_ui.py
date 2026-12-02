@@ -18,10 +18,11 @@ from .core import allowed, dest, log, run, save_conf, to_ui
 from .widgets import Favorites, Feed, Grid, LiveBulk, Section, rich_label
 
 
-MODES = {"account": "Account (@handle)", "latest": "Words: Latest", "top": "Words: Top"}
+MODES = {"account": "Account (@handle)", "latest": "Words: Latest", "top": "Words: Top", "nsfw": "Words: NSFW"}
 PLACEHOLDERS = {"account": "@handle   Enter = open that account's media tab",
                 "latest": "words, #tag, from:handle, -word   Enter = newest posts with images",
-                "top": "words, #tag, from:handle, -word   Enter = X's top posts with images"}
+                "top": "words, #tag, from:handle, -word   Enter = X's top posts with images",
+                "nsfw": "words, #tag   Enter = sensitive posts only, artist accounts first (untick the alt's 'Hide sensitive content')"}
 
 
 class XSection(Section):
@@ -95,6 +96,13 @@ class XSection(Section):
             self.last_state = kind
         self.banner.setText(text)
         self.resume_btn.setVisible(bool(why))
+        # a search / account tab whose page waits its turn says so, instead of a bare "Loading…"
+        pace = x.pace(self.conf)
+        wait = x.budget.next_ok(pace, r=0) - time.time()
+        for i in range(self.tabs.count()):
+            f = self.tabs.widget(i)
+            if isinstance(f, Feed) and f.loading and f.status.text().startswith("Loading page"):
+                f.status.setText(f"Loading page {f.page}…" + (f" waiting for X ({x.PACES[pace]}: next request in {wait:.0f} s)" if wait > 1 else ""))
 
     POOL = {"graph": "xgraph", "bulk": "xbulk"}  # checks use "x"
 
@@ -224,19 +232,20 @@ class XSection(Section):
         if q and (mode == "account" or q.startswith("@") and " " not in q):  # @handle opens the account in any mode
             self.open_artist(handle=q.lstrip("@"))
         elif q:
-            self.open_words(q, "Top" if mode == "top" else "Latest")
+            self.open_words(q, "Latest" if mode == "latest" else "Top", nsfw=mode == "nsfw")
 
-    def open_words(self, q, product="Latest"):
-        """Posts with images matching q, newest first or X's Top."""
+    def open_words(self, q, product="Latest", nsfw=False):
+        """Posts with images matching q, newest first or X's Top; nsfw: sensitive only, artist accounts first."""
         self.main.show_section(self)
-        log.info("x: search '%s' (%s)", q, product)
+        log.info("x: search '%s' (%s%s)", q, product, ", NSFW" * nsfw)
 
         def make():
             f = Feed(self, q)
             f.query = q
-            f.start([x.SearchSource(self.conf, q, product)])
+            f.start([x.SearchSource(self.conf, q, product, nsfw)])
             return f
-        self.open_tab(f"search:{product}:{q.lower()}", f"🔎 {q}" + (" (Top)" if product == "Top" else ""), make)
+        title = f"🔞 {q}" if nsfw else f"🔎 {q}" + (" (Top)" if product == "Top" else "")
+        self.open_tab(f"search:{product}:{'nsfw:' * nsfw}{q.lower()}", title, make)
 
     def open_artist(self, handle="", uid=""):
         """Media tab of an account; a bare @handle is looked up first (one request)."""

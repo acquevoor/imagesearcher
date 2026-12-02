@@ -45,28 +45,40 @@ STOP = threading.Event()  # set on quit: wakes sleeping requests so the app can 
 
 # ---------- the request budget ----------
 
+URGENT = ("SearchTimeline", "UserMedia", "UserByScreenName")  # what you open in the app; the rest is background
+
+
 class Budget:
     """One request at a time; the lock is held while waiting, so callers queue up in order instead of bursting.
     careful: GAP + random(0..JITTER) s apart, at most HOURLY per rolling hour.
     jd: JD_GAP + random(0..JD_JITTER) s apart, and a request to an operation whose X limit is used up
-    (x-rate-limit-remaining <= 1) waits until that limit's reset time."""
+    (x-rate-limit-remaining <= 1) waits until that limit's reset time.
+    What you clicked (URGENT operations) goes before background checks: a background request waiting its turn
+    steps aside until it has gone. The spacing between requests stays the same."""
 
     def __init__(self, clock=time.time, sleep=None, rand=random.random):
         self.clock, self.rand, self.lock = clock, rand, threading.Lock()
-        self.sleep = sleep or (lambda s: STOP.wait(s))
-        self.last, self.stamps = 0.0, []
+        self.wake = threading.Event()  # set when an urgent request arrives or leaves: sleepers look again
+        self.sleep = sleep or self._sleep
+        self.last, self.stamps, self.urgent = 0.0, [], 0
         self.limits = {}  # operation -> (remaining, reset epoch) from X's last reply
 
-    def next_ok(self, pace="careful", op=None):
-        now = self.clock()
+    def _sleep(self, s):
+        end = time.monotonic() + s
+        while not STOP.is_set() and (left := end - time.monotonic()) > 0:
+            if self.wake.wait(min(left, 1)):
+                return True  # woken: look again
+
+    def next_ok(self, pace="careful", op=None, r=None):
+        now, r = self.clock(), self.rand() if r is None else r
         self.stamps = [t for t in self.stamps if now - t < 3600]
         if pace == "jd":
-            t = max(now, self.last + JD_GAP + JD_JITTER * self.rand())
+            t = max(now, self.last + JD_GAP + JD_JITTER * r)
             rem, reset = self.limits.get(op, (None, 0))
             if rem is not None and rem <= 1 and reset > now:
                 t = max(t, reset + 2)
             return t
-        t = max(now, self.last + GAP + JITTER * self.rand())
+        t = max(now, self.last + GAP + JITTER * r)
         if len(self.stamps) >= HOURLY:
             t = max(t, self.stamps[0] + 3600)
         return t
@@ -89,21 +101,45 @@ class Budget:
             f" · {op} {rem} left" for op, (rem, reset) in sorted(self.limits.items()) if reset > now)[:200])
 
     def wait(self, check=lambda: None, pace="careful", op=None):
+        urgent, r, said = op in URGENT, self.rand(), False
         with self.lock:
-            check()
-            t = self.next_ok(pace, op)
-            wait = t - self.clock()
-            if pace == "jd" and wait > 5:
-                log.info("x: X's limit for %s is used up, waiting %.0f s (until %s)", op, wait, time.strftime("%H:%M:%S", time.localtime(t)))
-            elif pace != "jd" and wait > 0.5:
-                log.info("x: next request in %.0f s (%d of %d left this hour)", wait, self.left(), HOURLY)
-            if t > self.clock():
-                self.sleep(t - self.clock())
-            if STOP.is_set():
-                raise Paused("X: quitting")
-            check()  # a pause may have started while this request waited
-            self.last = self.clock()
-            self.stamps.append(self.last)
+            self.urgent += urgent
+            if urgent:
+                self.wake.set()
+            try:
+                while True:
+                    check()  # a pause may have started while this request waited
+                    if STOP.is_set():
+                        raise Paused("X: quitting")
+                    behind = not urgent and self.urgent  # until what you clicked has gone (it wakes us)
+                    t = self.clock() + 3600 if behind else self.next_ok(pace, op, r)
+                    wait = t - self.clock()
+                    if wait <= 0:
+                        break
+                    if not said and not behind:
+                        said = True
+                        if pace == "jd" and wait > 5:
+                            log.info("x: X's limit for %s is used up, waiting %.0f s (until %s)", op, wait, time.strftime("%H:%M:%S", time.localtime(t)))
+                        elif pace != "jd" and wait > 0.5:
+                            log.info("x: next request%s in %.0f s (%d of %d left this hour)", f" ({op}, goes first)" if urgent else "",
+                                     wait, self.left(), HOURLY)
+                    self.wake.clear()
+                    self.lock.release()
+                    try:
+                        woken = self.sleep(wait)
+                    finally:
+                        self.lock.acquire()
+                    if not woken and not behind:  # slept the whole wait: go
+                        check()
+                        if STOP.is_set():
+                            raise Paused("X: quitting")
+                        break
+                self.last = self.clock()
+                self.stamps.append(self.last)
+            finally:
+                self.urgent -= urgent
+                if urgent:
+                    self.wake.set()
 
     def left(self):
         """Requests still allowed in the rolling hour (for the banner)."""
@@ -462,7 +498,19 @@ def user_of(d):
         return None
     return {"id": d["rest_id"], "handle": handle, "name": core.get("name") or legacy.get("name") or handle,
             "following": legacy.get("friends_count", 0), "followers": legacy.get("followers_count", 0),
-            "media": legacy.get("media_count", 0)}
+            "media": legacy.get("media_count", 0), "posts": legacy.get("statuses_count", 0),
+            "bio": legacy.get("description") or (d.get("profile_bio") or {}).get("description") or ""}
+
+
+ART_WORDS = re.compile(r"🔞|🎨|\b(?:art|artist|arts|illust\w*|drawing\w*|commissions?|comms|nsfw|18\+|r-?18|ai|aiart|ai art|stable ?diffusion|"
+                       r"novelai|nai|pixiv|fanbox|patreon|fantia|skeb|gumroad|ko-?fi|vgen|artz)\b", re.I)
+
+
+def artist_score(author, sensitive):
+    """How much an account looks like an (AI) artist: art words in its name / bio, mostly media posts, this post NSFW."""
+    # ponytail: a keyword heuristic; reading each account's media tab would be the upgrade, but costs requests
+    return (2 * bool(ART_WORDS.search(f"{author.get('name', '')} {author.get('bio', '')}"))
+            + (author.get("media", 0) >= 0.3 * max(author.get("posts", 0), 1)) + bool(sensitive))
 
 
 def users(data):
@@ -509,7 +557,8 @@ def media_post(t, rt_by=None):
     return make_post("x", tid, media[0]["media_url_https"] + "?name=small", files, samples, tags,
                      "e" if lg.get("possibly_sensitive") else "g", f"https://x.com/{author['handle'] or 'i'}/status/{tid}",
                      info.get("width", 0), info.get("height", 0), user=author["id"], handle=author["handle"],
-                     user_name=f"{author['name']} (@{author['handle']})" if author["handle"] else "", title=text[:120], rt_by=rt_by)
+                     user_name=f"{author['name']} (@{author['handle']})" if author["handle"] else "", title=text[:120], rt_by=rt_by,
+                     artist=artist_score(author, lg.get("possibly_sensitive")))
 
 
 def tweets(data, by=None):
@@ -611,9 +660,12 @@ class SearchSource(Source):
     """A word search (X's own syntax: from:, #tag, -word, lang:…), media posts only, newest ("Latest") or "Top"."""
     label = "X"
 
-    def __init__(self, conf, q, product="Latest"):
-        self.conf, self.product, self.cursor, self.state = conf, product, None, load_state()
-        self.q = q if "filter:" in q else f"{q} filter:media"
+    def __init__(self, conf, q, product="Latest", nsfw=False):
+        """nsfw: only sensitive posts (X's -filter:safe; the account's "Hide sensitive content" search setting must
+        be off), artist-like accounts first on each page."""
+        self.conf, self.product, self.nsfw, self.cursor, self.state = conf, product, nsfw, None, load_state()
+        self.q = q + " filter:media" * (not re.search(r"filter:(?:media|images|videos|native_video)", q)) \
+            + " -filter:safe" * (nsfw and "filter:safe" not in q)
 
     def fetch(self, page):
         if page == 1:
@@ -625,6 +677,10 @@ class SearchSource(Source):
             v["cursor"] = self.cursor
         posts, cursor, _ = tweets(gql(self.conf, self.state, "SearchTimeline", v))
         self.cursor = cursor if posts and cursor != self.cursor else None
+        if self.nsfw:
+            posts.sort(key=lambda p: -p.get("artist", 0))  # stable: X's order within a score
+            if posts and not any(p["rating"] == "e" for p in posts):
+                log.warning("x: NSFW search got no sensitive posts: is the alt's 'Hide sensitive content' search setting still on?")
         log.info("x: search '%s' (%s) page %d: %d posts%s", self.q, self.product, page, len(posts), "" if self.cursor else ", last page")
         return posts
 
