@@ -4,7 +4,10 @@ accounts at least MIN_OVERLAP of them follow; plus bulk downloads of one @handle
 followers). Every request goes through one budget (Budget): "jd" pace goes about as fast as X allows, like
 JDownloader (waits only when X's rate-limit headers say a limit is used up); "careful" is slow and capped.
 Lock / suspension replies stop all X traffic until Resume."""
+import base64
+import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -20,7 +23,7 @@ BEARER = ("AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D"
           "1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA")  # the public token of X's own web client
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
 GQL = "https://x.com/i/api/graphql/"
-OPS = ("UserByScreenName", "Following", "Followers", "UserTweets", "UserMedia")
+OPS = ("UserByScreenName", "Following", "Followers", "UserTweets", "UserMedia", "SearchTimeline")
 PACES = {"jd": "JDownloader (fast)", "careful": "Careful (slow)"}
 JD_GAP, JD_JITTER = 1.0, 0.5  # jd pace: seconds between requests; X's own rate-limit headers do the rest
 JD_429_WAIT = 900  # a 429 without a reset time: wait 15 min
@@ -212,8 +215,11 @@ def request(conf, url, op=None):
     p = pace(conf)
     for attempt in (1, 2):
         budget.wait(lambda: check(conf), p, op)
+        h = headers(conf)
+        if op == "SearchTimeline":  # X refuses search without it (404); the other operations don't ask yet
+            h["x-client-transaction-id"] = transaction_id(conf, "GET", urllib.parse.urlsplit(url).path)
         try:
-            with open_url(url, headers=headers(conf)) as r:
+            with open_url(url, headers=h) as r:
                 body = r.read()
                 budget.note(op, r.headers)
             break
@@ -259,10 +265,10 @@ def handle(conf, kind, msg):
 
 # The web client's GraphQL query ids and feature switches. x.com's front end no longer ships them in a readable main.js
 # (it moved to Relay chunks), so they're kept here, taken from gallery-dl (github.com/mikf/gallery-dl,
-# extractor/twitter.py, 2026-11-03). When X rotates them, requests fail with a 404: update the app (git pull).
+# extractor/twitter.py, 2026-11-03; SearchTimeline 2026-12-02). When X rotates them, requests fail with a 404: update the app (git pull).
 QIDS = {"UserByScreenName": "ck5KkZ8t5cOmoLssopN99Q", "Following": "SaWqzw0TFAWMx1nXWjXoaQ",
         "Followers": "i6PPdIMm1MO7CpAqjau7sw", "UserTweets": "E8Wq-_jFSaU7hxVcuOPR9g",
-        "UserMedia": "jCRhbOzdgOHp6u9H4g2tEg"}
+        "UserMedia": "jCRhbOzdgOHp6u9H4g2tEg", "SearchTimeline": "4fpceYZ6-YQCx_JSl_Cn_A"}
 FEATURES_USER = {
     "hidden_profile_subscriptions_enabled": True,
     "payments_enabled": False,
@@ -344,13 +350,92 @@ def gql(conf, state, op, variables):
 
 def gql_once(conf, state, op, variables):
     o = ops(conf, state)[op]
-    log.info("x: %s %s", op, ", ".join(f"{k}={v}" for k, v in variables.items() if k in ("screen_name", "userId", "count"))
+    log.info("x: %s %s", op, ", ".join(f"{k}={v}" for k, v in variables.items() if k in ("screen_name", "userId", "count", "rawQuery", "product"))
              + (" (next page)" if variables.get("cursor") else ""))
     url = GQL + f"{o['qid']}/{op}?" + urllib.parse.urlencode({
         "variables": json.dumps(variables, separators=(",", ":")),
         "features": json.dumps(o["features"], separators=(",", ":")),
         "fieldToggles": json.dumps(o["toggles"], separators=(",", ":"))})
     return request(conf, url, op)
+
+
+# ---------- x-client-transaction-id ----------
+# ponytail: ported from XClientTransaction (MIT, github.com/iSarabjitDhiman/XClientTransaction). It reads x.com's
+# front end (the site-verification key, the loading animation, the key-byte indices in the script that makes the id),
+# so it breaks whenever X reworks that: search then 404s again until the app is updated.
+TXN = {"t": 0}
+TXN_SCRIPT = re.compile(r'\["([\w-]+)"\]\.forEach\(function\(name\)\{var href="(https://abs\.twimg\.com/[\w/.-]+/)"\+name\+"\.js";var script')
+
+
+def txn_keys(conf):
+    """(key bytes, animation key) from x.com's home page and its id script, read again every 3 hours."""
+    if time.time() - TXN["t"] > 3 * 3600:
+        h = {k: v for k, v in headers(conf).items() if k not in ("Authorization", "x-csrf-token")}
+        page = http("https://x.com/home", headers=h).decode(errors="replace")
+        m = TXN_SCRIPT.search(page)
+        if not m:
+            raise RuntimeError("X: can't find the script that makes x-client-transaction-id (X changed its site; update the app)")
+        js = http(f"{m[2]}{m[1]}.js").decode(errors="replace")
+        row, *idx = [int(i) for i in re.findall(r"\(\w\[(\d\d?)\],\s*16\)", js)]
+        key = base64.b64decode(re.search(r'name="twitter-site-verification" content="([^"]+)"', page)[1])
+        svg = page.split(f'id="loading-x-anim-{key[5] % 4}"', 1)[1].split("</svg>", 1)[0]
+        frames = [[int(n) for n in re.findall(r"\d+", part)] for part in re.findall(r' d="([^"]+)"', svg)[1][9:].split("C")]
+        t = math.floor(math.prod(key[i] % 16 for i in idx) / 10 + 0.5) * 10  # JavaScript's Math.round
+        TXN.update(t=time.time(), key=key, anim=animation_key(frames[key[row] % 16], t / 4096))
+        log.info("x: transaction id keys read (script %s)", m[1])
+    return TXN["key"], TXN["anim"]
+
+
+def cubic(c, t):
+    """The CSS cubic-bezier(c) easing at time t."""
+    calc = lambda a, b, m: 3 * a * (1 - m) * (1 - m) * m + 3 * b * (1 - m) * m * m + m ** 3  # noqa: E731
+    if t <= 0:
+        return t * (c[1] / c[0] if c[0] > 0 else c[3] / c[2] if c[1] == 0 and c[2] > 0 else 0)
+    if t >= 1:
+        return 1 + (t - 1) * ((c[3] - 1) / (c[2] - 1) if c[2] < 1 else (c[1] - 1) / (c[0] - 1) if c[2] == 1 and c[0] < 1 else 0)
+    lo, hi, mid = 0.0, 1.0, 0.0
+    while lo < hi:
+        mid = (lo + hi) / 2
+        x = calc(c[0], c[2], mid)
+        if abs(t - x) < 0.00001:
+            break
+        lo, hi = (mid, hi) if x < t else (lo, mid)
+    return calc(c[1], c[3], mid)
+
+
+def float_hex(x):
+    """JavaScript's x.toString(16) for 0 <= x, in capitals."""
+    whole, frac = int(x), x - int(x)
+    out = format(whole, "X") if whole else ""
+    if frac:
+        out += "."
+        while frac > 0:
+            frac *= 16
+            out += "0123456789ABCDEF"[int(frac)]
+            frac -= int(frac)
+    return out
+
+
+def animation_key(f, t):
+    """One row of the loading animation (colours, rotation, easing) at time t -> its hex key."""
+    scale = lambda v, lo, hi: v * (hi - lo) / 255 + lo  # noqa: E731
+    v = cubic([round(scale(n, -1.0 if i % 2 else 0.0, 1.0), 2) for i, n in enumerate(f[7:])], t)
+    color = [max(0.0, min(255.0, a * (1 - v) + b * v)) for a, b in zip(f[:3], f[3:6])]
+    rad = math.radians(math.floor(scale(f[6], 60.0, 360.0)) * v)
+    out = [format(round(c), "x") for c in color]
+    for m in (math.cos(rad), -math.sin(rad), math.sin(rad), math.cos(rad)):
+        h = float_hex(abs(round(m, 2)))
+        out.append(f"0{h}".lower() if h.startswith(".") else h or "0")
+    return re.sub(r"[.-]", "", "".join(out) + "00")
+
+
+def transaction_id(conf, method, path, now=None, rand=None):
+    key, anim = txn_keys(conf)
+    now = int((time.time() if now is None else now) - 1682924400)
+    digest = hashlib.sha256(f"{method}!{path}!{now}obfiowerehiring{anim}".encode()).digest()
+    r = random.randrange(256) if rand is None else rand
+    data = bytes([r, *(b ^ r for b in [*key, *now.to_bytes(4, "little"), *digest[:16], 3])])
+    return base64.b64encode(data).decode().rstrip("=")
 
 
 # ---------- reading replies (walked, not path-matched: X moves fields around often) ----------
@@ -519,6 +604,28 @@ class MediaSource(Source):
         posts, cursor, _ = tweets(gql(self.conf, self.state, "UserMedia", v))
         self.cursor = cursor if posts and cursor != self.cursor else None
         log.info("x: media of @%s page %d: %d posts%s", self.handle or self.uid, page, len(posts), "" if self.cursor else ", last page")
+        return posts
+
+
+class SearchSource(Source):
+    """A word search (X's own syntax: from:, #tag, -word, lang:…), media posts only, newest ("Latest") or "Top"."""
+    label = "X"
+
+    def __init__(self, conf, q, product="Latest"):
+        self.conf, self.product, self.cursor, self.state = conf, product, None, load_state()
+        self.q = q if "filter:" in q else f"{q} filter:media"
+
+    def fetch(self, page):
+        if page == 1:
+            self.cursor = None
+        elif not self.cursor:
+            return []
+        v = {"rawQuery": self.q, "count": 40, "querySource": "typed_query", "product": self.product, "withGrokTranslatedBio": False}
+        if self.cursor:
+            v["cursor"] = self.cursor
+        posts, cursor, _ = tweets(gql(self.conf, self.state, "SearchTimeline", v))
+        self.cursor = cursor if posts and cursor != self.cursor else None
+        log.info("x: search '%s' (%s) page %d: %d posts%s", self.q, self.product, page, len(posts), "" if self.cursor else ", last page")
         return posts
 
 

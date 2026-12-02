@@ -1,4 +1,5 @@
 """Offline self-check (`imagesearcher.py --selftest`, also the Nix flake check): parsers fed with trimmed real replies."""
+import base64
 import hashlib
 import io
 import json
@@ -347,6 +348,32 @@ def xtest():
             assert x.load_state()["checked"]["1"] and oct(x.STATE_PATH.stat().st_mode)[-3:] == "600"
         finally:
             x.STATE_PATH, x.user_tweets = orig
+    # word search: filter:media added, the product sent, page 2 carries the cursor
+    sent, orig = [], (x.gql, x.load_state)
+    x.gql, x.load_state = (lambda conf, state, op, v: sent.append((op, v)) or reply), (lambda: {})
+    try:
+        src = x.SearchSource({}, "miku", "Top")
+        assert len(src.fetch(1)) == 3 and len(src.fetch(2)) == 3
+        assert sent[0] == ("SearchTimeline", {"rawQuery": "miku filter:media", "count": 40, "querySource": "typed_query", "product": "Top",
+                                              "withGrokTranslatedBio": False}) and sent[1][1]["cursor"] == "CUR2"
+        assert x.SearchSource({}, "a filter:images").q == "a filter:images"
+    finally:
+        x.gql, x.load_state = orig
+    # x-client-transaction-id: the animation key matches XClientTransaction's own, the id decodes back
+    assert x.animation_key([10, 30, 210, 4, 219, 115, 84, 79, 100, 32, 233, 74, 105], 0.4375) == \
+        "69795030a3d70a3d70a40fae147ae147ae0fae147ae147ae030a3d70a3d70a400"
+    assert x.animation_key([145, 105, 123, 57, 154, 69, 2, 121, 25, 124, 190, 138, 123], 1.2) == \
+        "27a43a0451eb851eb8520f5c28f5c28f5c0f5c28f5c28f5c0451eb851eb85200"
+    assert x.animation_key([0] * 13, 0.1) == "0000c7ae147ae147b0a147ae147ae1480a147ae147ae1480c7ae147ae147b00"
+    x.TXN.update(t=time.time(), key=bytes(range(48)), anim="abc")
+    try:
+        tid = x.transaction_id({}, "GET", "/i/api/graphql/q/SearchTimeline", now=1682924400 + 258, rand=7)
+    finally:
+        x.TXN["t"] = 0
+    raw = base64.b64decode(tid + "=" * (-len(tid) % 4))
+    plain = bytes(b ^ raw[0] for b in raw[1:])
+    want = hashlib.sha256(b"GET!/i/api/graphql/q/SearchTimeline!258obfiowerehiringabc").digest()[:16]
+    assert raw[0] == 7 and plain == bytes(range(48)) + (258).to_bytes(4, "little") + want + b"\x03"
     xtest2()
 
 

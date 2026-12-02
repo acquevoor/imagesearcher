@@ -9,13 +9,19 @@ import webbrowser
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QListWidgetItem,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QListWidgetItem,
     QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from . import x
 from .core import allowed, dest, log, run, save_conf, to_ui
 from .widgets import Favorites, Feed, Grid, LiveBulk, Section, rich_label
+
+
+MODES = {"account": "Account (@handle)", "latest": "Words: Latest", "top": "Words: Top"}
+PLACEHOLDERS = {"account": "@handle   Enter = open that account's media tab",
+                "latest": "words, #tag, from:handle, -word   Enter = newest posts with images",
+                "top": "words, #tag, from:handle, -word   Enter = X's top posts with images"}
 
 
 class XSection(Section):
@@ -31,6 +37,14 @@ class XSection(Section):
         log.info("x: state loaded: %d follows, ring 2 = %d accounts%s, %d cached posts, %d accounts checked before",
                  len(st["follows"]), len(st["graph"]["ring2"]), f" (graph paused at {st['graph']['next']})" if st["graph"]["next"] else "",
                  len(st["posts"]), len(st["checked"]))
+        self.mode = QComboBox(toolTip="Account: open one @handle's media tab. Words: search X's posts with images "
+                              "(X's own syntax works: #tag, from:handle, -word, lang:ja)")
+        for k, label in MODES.items():
+            self.mode.addItem(label, k)
+        self.mode.setCurrentIndex(max(0, self.mode.findData(self.conf["x"]["search_mode"])))
+        self.mode.currentIndexChanged.connect(self.mode_changed)
+        self.mode_changed()
+        self.bar.addWidget(self.mode)
         self.bar.addWidget(self.q, 1)
         for w in (QPushButton("Open", clicked=lambda: self.search()), self.saved, self.star,
                   QPushButton("⬇ Bulk @handle…", toolTip="Download all media of one account (optionally its following / followers too)",
@@ -197,11 +211,32 @@ class XSection(Section):
                                               + ("" if b["finished"] else " — Continue picks it up"))
         self.update_banner()
 
+    def mode_changed(self):
+        m = self.mode.currentData()
+        self.q.setPlaceholderText(PLACEHOLDERS[m])
+        if m != self.conf["x"]["search_mode"]:
+            self.conf["x"]["search_mode"] = m
+            save_conf(self.conf)
+
     # --- tabs ---
-    def search(self, q=None):
-        q = (self.q.text() if q is None else q).strip().lstrip("@")
-        if q:
-            self.open_artist(handle=q)
+    def search(self, q=None, mode=None):
+        q, mode = (self.q.text() if q is None else q).strip(), mode or self.mode.currentData()
+        if q and (mode == "account" or q.startswith("@") and " " not in q):  # @handle opens the account in any mode
+            self.open_artist(handle=q.lstrip("@"))
+        elif q:
+            self.open_words(q, "Top" if mode == "top" else "Latest")
+
+    def open_words(self, q, product="Latest"):
+        """Posts with images matching q, newest first or X's Top."""
+        self.main.show_section(self)
+        log.info("x: search '%s' (%s)", q, product)
+
+        def make():
+            f = Feed(self, q)
+            f.query = q
+            f.start([x.SearchSource(self.conf, q, product)])
+            return f
+        self.open_tab(f"search:{product}:{q.lower()}", f"🔎 {q}" + (" (Top)" if product == "Top" else ""), make)
 
     def open_artist(self, handle="", uid=""):
         """Media tab of an account; a bare @handle is looked up first (one request)."""
@@ -226,8 +261,8 @@ class XSection(Section):
     def open_tag(self, tag, cat=""):
         if tag.startswith("user:"):
             self.open_artist(handle=tag[5:])
-        else:  # hashtags: X's own page in the browser (no search from the app)
-            webbrowser.open(f"https://x.com/hashtag/{tag}")
+        else:  # hashtags: a word search for #tag
+            self.open_words(f"#{tag}")
 
     def post_actions(self, v):
         p = v.p
