@@ -70,6 +70,7 @@ def no_close(tabs, i):
         tabs.tabBar().setTabButton(i, side, None)
 
 
+THUMB_URL = Qt.UserRole + 1  # a tile's thumbnail address until its download is queued
 THUMBS = {}  # ponytail: unbounded in-memory cache, fine for a browsing session; LRU if RAM ever matters
 
 # True while a middle-click runs an item's double-click action: tabs it opens stay in the background
@@ -193,6 +194,31 @@ class Grid(QListWidget):
         self.setItemDelegate(Marks(self))
         self.setMouseTracking(True)  # hover outlines of ♥ / ★
         self.viewport().setAttribute(Qt.WA_Hover)
+        # thumbnails download only for tiles on screen (and one screen ahead): a grid of thousands, or one in a
+        # hidden tab, doesn't hold up the thumbnails you're looking at
+        self.lazy = QTimer(self, singleShot=True, interval=60, timeout=self.load_visible)
+        self.verticalScrollBar().valueChanged.connect(self.lazy.start)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.lazy.start()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self.lazy.start()
+
+    def load_visible(self):
+        if not self.isVisible():
+            return
+        vp = self.viewport().rect()
+        near = vp.adjusted(0, -vp.height() // 2, 0, vp.height())
+        # ponytail: checks every tile, a few ms for thousands; walk from indexAt(top) if grids grow far bigger
+        for i in range(self.count()):
+            it = self.item(i)
+            url = it.data(THUMB_URL)
+            if url and self.visualItemRect(it).intersects(near):
+                it.setData(THUMB_URL, None)
+                self.load_thumb(url, it)
 
     def mouseReleaseEvent(self, e):
         it = self.itemAt(e.position().toPoint()) if e.button() == Qt.MiddleButton else None
@@ -351,7 +377,11 @@ class Grid(QListWidget):
         it.setText(text or f"{LABELS.get(p['site'], p['site'])}{alts} {p['id']}{pages}{anim}")
         it.setData(Qt.UserRole, p)
         it.setToolTip(p.get("title") or " ".join(p["tags"][:40]))
-        self.load_thumb(p["thumb"], it)
+        if p["thumb"] in THUMBS:
+            it.setIcon(THUMBS[p["thumb"]])
+        else:  # fetched once it scrolls into view (load_visible)
+            it.setData(THUMB_URL, p["thumb"])
+            self.lazy.start()
 
     def load_thumb(self, url, item):
         if url in THUMBS:
