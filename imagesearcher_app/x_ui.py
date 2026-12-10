@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import x
-from .core import allowed, dest, log, run, save_conf, to_ui
+from .core import THUMB, allowed, dest, log, run, save_conf, to_ui
 from .widgets import Favorites, Feed, Grid, LiveBulk, Section, rich_label
 
 
@@ -289,19 +289,26 @@ class XSection(Section):
 
 
 class Ring(QWidget):
-    """Timeline (ring 1) or Discover (ring 2): the cached posts at once, then on first show one batch of
-    account checks; "Check next" runs another. Discover also builds the follow graph (hours, resumable)."""
+    """Timeline (ring 1) or Discover (ring 2): the cached posts PAGE at a time as you scroll down (like a search),
+    then on first show one batch of account checks; "Check next" runs another. What a check finds waits behind
+    "⬆ N new posts" instead of shifting the grid. Discover also builds the follow graph (hours, resumable)."""
+    PAGE = 100
 
     def __init__(self, section, ring):
         super().__init__()
         self.section, self.ring, self.started = section, ring, False
         self.label = "x timeline" if ring == 1 else "x discover"
         self.grid = Grid(section.open_image)
-        self.grid.feed = self  # Viewer: download label; more() is a no-op (no requests from arrow keys)
+        self.grid.feed = self  # Viewer: download label; more() shows the next cached page (no requests)
+        self.rest, self.pending = [], []  # cached posts not shown yet / new ones from a check, not shown yet
+        sb = self.grid.verticalScrollBar()
+        sb.valueChanged.connect(lambda v: v >= sb.maximum() - THUMB and self.more())
         self.check_btn = QPushButton(f"⟳ Check next {x.BATCH} accounts", clicked=self.check)
+        self.new_btn = QPushButton(clicked=self.show_new, visible=False)
         self.status = QLabel()
         row = QHBoxLayout()
         row.addWidget(self.status, 1)
+        row.addWidget(self.new_btn)
         if ring == 2:
             self.graph_btn = QPushButton("Build graph", clicked=self.build)
             row.addWidget(self.graph_btn)
@@ -317,7 +324,29 @@ class Ring(QWidget):
         lay.addWidget(self.grid, 1)
 
     def more(self):
-        pass
+        """The next PAGE of cached posts (no requests)."""
+        if self.rest:
+            page, self.rest = self.rest[:self.PAGE], self.rest[self.PAGE:]
+            self.grid.add(page)
+            self.refresh()
+            self.fill()
+
+    def fill(self):
+        if self.rest and self.isVisible():
+            self.grid.doItemsLayout()  # see Feed.fill
+            if self.grid.verticalScrollBar().maximum() == 0:
+                QTimer.singleShot(0, self.more)
+
+    def show_new(self):
+        """⬆ N new posts: put what the checks found at the top, newest first."""
+        posts, self.pending = self.pending, []
+        for p in sorted(posts, key=lambda p: int(p["id"])):
+            it = QListWidgetItem(QIcon(self.grid.blank), "")
+            self.grid.insertItem(0, it)
+            self.grid.set_post(it, p)
+        self.new_btn.hide()
+        self.grid.scrollToTop()
+        self.refresh()
 
     def accounts(self):
         st = self.section.state
@@ -325,6 +354,7 @@ class Ring(QWidget):
 
     def showEvent(self, e):
         super().showEvent(e)
+        self.fill()
         if not self.started:
             self.started = True
             self.show_cached()
@@ -341,14 +371,16 @@ class Ring(QWidget):
         bl = set(self.section.conf["blacklist"])
         self.grid.restart()
         mine = [p for p in self.section.state["posts"] if p.get("ring") == self.ring]
-        self.grid.add([p for p in mine if allowed(p, bl)])
-        log.info("x: %s: showing %d cached posts (%d hidden by blacklist)", self.label, self.grid.count(), len(mine) - self.grid.count())
-        self.refresh()
+        self.rest, self.pending = [p for p in mine if allowed(p, bl)], []
+        self.new_btn.hide()
+        log.info("x: %s: %d cached posts, shown %d at a time (%d hidden by blacklist)", self.label, len(self.rest), self.PAGE, len(mine) - len(self.rest))
+        self.more()
 
     def refresh(self):
         accts, st = self.accounts(), self.section.state
         checked = sum(1 for a in accts if a["id"] in st["checked"])
-        self.status.setText(f"{self.grid.count()} posts · {checked}/{len(accts)} accounts checked" if accts else
+        shown = f"{self.grid.count()} of {self.grid.count() + len(self.rest)} posts shown" if self.rest else f"{self.grid.count()} posts"
+        self.status.setText(f"{shown} · {checked}/{len(accts)} accounts checked" if accts else
                             ("Build the graph first: it reads who your follows follow (slow, resumable)." if self.ring == 2
                              else "Nothing checked yet."))
         if self.ring == 2:
@@ -367,13 +399,15 @@ class Ring(QWidget):
                                         for a in g["ring2"][:60]))
 
     def add_new(self, posts):
-        """Newest first at the top (ponytail: arrival order across accounts is only roughly by date)."""
+        """A check's finds wait behind "⬆ N new posts" (straight in while the grid is empty)
+        (ponytail: arrival order across accounts is only roughly by date)."""
         bl = set(self.section.conf["blacklist"])
-        for p in sorted(posts, key=lambda p: int(p["id"])):
-            if allowed(p, bl):
-                it = QListWidgetItem(QIcon(self.grid.blank), "")
-                self.grid.insertItem(0, it)
-                self.grid.set_post(it, p)
+        self.pending += [p for p in posts if allowed(p, bl)]
+        if not self.grid.count():
+            return self.show_new()
+        if self.pending:
+            self.new_btn.setText(f"⬆ {len(self.pending)} new posts")
+            self.new_btn.show()
         self.refresh()
 
     def check(self):

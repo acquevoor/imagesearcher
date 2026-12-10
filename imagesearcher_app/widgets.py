@@ -547,8 +547,10 @@ class Feed(QWidget):
     def fill(self):
         """Fetch the next page while the grid doesn't fill the window, but only when visible: a hidden tab's
         scrollbar always reads empty, and paging on in the background could crawl a whole site."""
-        if self.active and self.isVisible() and self.grid.verticalScrollBar().maximum() == 0:
-            QTimer.singleShot(0, self.more)
+        if self.active and self.isVisible():
+            self.grid.doItemsLayout()  # Qt lays tiles out later: until then the scrollbar reads empty and pages pile up
+            if self.grid.verticalScrollBar().maximum() == 0:
+                QTimer.singleShot(0, self.more)
 
     def showEvent(self, e):
         super().showEvent(e)
